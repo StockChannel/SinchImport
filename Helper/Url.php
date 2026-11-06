@@ -4,16 +4,19 @@ namespace SITC\Sinchimport\Helper;
 use Magento\Catalog\Model\ResourceModel\Category\Collection;
 use Magento\Catalog\Model\ResourceModel\Category\CollectionFactory;
 use Magento\CatalogUrlRewrite\Model\CategoryUrlRewriteGenerator;
+use Magento\Framework\App\Area;
 use Magento\Framework\App\Helper\AbstractHelper;
 use Magento\Framework\App\Helper\Context;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Exception\NoSuchEntityException;
+use Magento\Store\Model\App\Emulation;
+use Magento\Store\Model\Store;
 use Magento\Store\Model\StoreManagerInterface;
 use Magento\UrlRewrite\Model\UrlPersistInterface;
 use \Magento\Framework\App\ResourceConnection;
 use Magento\CatalogUrlRewrite\Model\CategoryUrlPathGenerator;
+use SITC\Sinchimport\Logger\Logger;
 use Symfony\Component\Console\Output\ConsoleOutput;
-use Zend_Log_Exception;
 
 /**
  * Class Url
@@ -32,6 +35,7 @@ class Url extends AbstractHelper
 
 
     public function __construct(
+        protected Logger $logger,
         ConsoleOutput $output,
         StoreManagerInterface $storeManager,
         CategoryUrlPathGenerator $categoryUrlPathGenerator,
@@ -49,12 +53,13 @@ class Url extends AbstractHelper
         $this->categoryUrlPathGenerator = $categoryUrlPathGenerator;
         $this->storeManager = $storeManager;
         $this->output = $output;
+
+        $this->logger = $logger->withName("UrlHelper");
     }
 
 
     public function generateCategoryUrl(): void
     {
-
         try {
             $this->output->writeln("Begin generate category url");
             $this->connection->getConnection()->beginTransaction();
@@ -70,6 +75,7 @@ class Url extends AbstractHelper
             $this->output->writeln("Generate category url success with " . $categoryCollection->getSize() . ' categories');
             $this->connection->getConnection()->commit();
         } catch (\Exception $e) {
+            $this->logger->error("Error generating category URLs", ['exception' => $e]);
             $this->connection->getConnection()->rollBack();
             $this->output->writeln("Error when generate category url,please check the log");
             return;
