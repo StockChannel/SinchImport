@@ -66,7 +66,9 @@ class Sinch {
     private string $field_terminated_char;
     private string $import_status_table;
     private string $import_status_statistic_table;
-    private int $current_import_status_statistic_id;
+    // 0 until a run is actually started (i.e. the import lock is held); 0 matches no statistic row,
+    // so status writes made before a run starts are harmless no-ops
+    private int $current_import_status_statistic_id = 0;
     private ?int $_categoryEntityTypeId = null;
     private ?int $_categoryDefault_attribute_set_id = null;
     private string $import_run_type = 'MANUAL';
@@ -268,32 +270,45 @@ class Sinch {
         $this->_categoryMetadescriptionAttrId = $this->dataHelper->getCategoryAttributeId('meta_description');
         $this->_categoryDescriptionAttrId = $this->dataHelper->getCategoryAttributeId('description');
 
-        $this->initImportStatuses('FULL');
-
-        $file_privileg = $this->checkDbPrivileges();
-        if (!$file_privileg) {
-            $this->_setErrorMessage(
-                "LOAD DATA option not set"
-            );
-            throw new LocalizedException(__("LOAD DATA option not enabled in database"));
-        }
-
-        $local_infile = $this->checkLocalInFile();
-        if (!$local_infile) {
-            $this->_setErrorMessage(
-                "LOCAL INFILE is not enabled in the database"
-            );
-            throw new LocalizedException(__("LOCAL INFILE is not enabled in the database"));
-        }
-
         if ($this->canImport()) {
             $current_vhost = $this->scopeConfig->getValue(
                 'web/unsecure/base_url',
                 ScopeInterface::SCOPE_STORE
             );
             try {
-                $this->_doQuery("SELECT GET_LOCK('sinchimport_{$current_vhost}', 30)");
+                // Check the lock result: GET_LOCK returns 1 if acquired, 0 on timeout (another import
+                // holds it), NULL on error. Previously an unacquired lock still fell through and ran
+                // the import concurrently with the running one.
+                $lockAcquired = (int)$this->_doQuery("SELECT GET_LOCK('sinchimport_{$current_vhost}', 30)")->fetchColumn();
+                if ($lockAcquired !== 1) {
+                    $this->print("--------ANOTHER IMPORT IS HOLDING THE LOCK, ABANDONING THIS ATTEMPT--------");
+                    return;
+                }
                 $this->print("Import lock acquired");
+                // Only record this run in the statistics table now we hold the lock. Initialising earlier
+                // meant an attempt that never acquired the lock (a) added a phantom 'Run' record and
+                // (b) its stale-run sweep marked the actually-running import as Failed
+                $this->initImportStatuses('FULL');
+
+                // Database preconditions are checked only once the run record exists: errors recorded
+                // before it would have nowhere to be saved and thus be invisible to an admin
+                $file_privileg = $this->checkDbPrivileges();
+                if (!$file_privileg) {
+                    $this->_setErrorMessage(
+                        "LOAD DATA option not set"
+                    );
+                    throw new LocalizedException(__("LOAD DATA option not enabled in database"));
+                }
+
+                $local_infile = $this->checkLocalInFile();
+                if (!$local_infile) {
+                    $this->_setErrorMessage(
+                        "LOCAL INFILE is not enabled in the database"
+                    );
+                    throw new LocalizedException(__("LOCAL INFILE is not enabled in the database"));
+                }
+                // We need to empty sinch_import_status only when the lock is acquired otherwise we inadvertently erase status info on the running import if a second attempts to start
+                $this->prepareImportStatusTable();
                 $this->addImportStatus('Start Import');
                 //Once we hold the import lock, check/await indexer completion
                 $this->print("Making sure no indexers are currently running");
@@ -343,7 +358,6 @@ class Sinch {
                     Download::FILE_REASONS_TO_BUY,
                     Download::FILE_REVIEWS,
                     Download::FILE_BUNDLES,
-                    Download::FILE_BUNDLE_CATEGORIES,
                     Download::FILE_BUNDLE_ITEMS,
                     Download::FILE_BUNDLE_ITEMS_PRODUCTS,
                     Download::FILE_BUNDLE_GROUPS,
@@ -593,10 +607,17 @@ class Sinch {
         }
     }
 
+    /**
+     * Create (or promote a previously scheduled) run record in the statistics table and mark any
+     * other Run/Scheduled records as failed stale leftovers from crashed runs. Must only be called
+     * once the import lock has been acquired: otherwise a blocked second attempt would add a
+     * phantom run record and mark the genuinely running import as Failed.
+     *
+     * @param string $type
+     * @return void
+     */
     private function initImportStatuses($type): void
     {
-        $this->conn->query("TRUNCATE TABLE {$this->import_status_table}");
-
         $scheduledImportId = false;
         if ($this->import_run_type == 'MANUAL') {
             $scheduledImportId = $this->conn->fetchOne(
@@ -651,6 +672,11 @@ class Sinch {
                 AND id != :id",
             [":id" => $this->current_import_status_statistic_id]
         );
+    }
+
+    private function prepareImportStatusTable(): void
+    {
+        $this->conn->query("TRUNCATE TABLE {$this->import_status_table}");
     }
 
     private function _doQuery($query, $binds = [], $forceStopLogging = false): Zend_Db_Statement_Interface
@@ -1927,6 +1953,7 @@ class Sinch {
                          list_summary_value_4 varchar(255),
                          manufacturer_name varchar(255) default NULL,
                          store_category_id int(11),
+                         product_type int(11) DEFAULT 1,
                          KEY pt_store_category_product_id (`store_category_id`),
                          KEY pt_product_sku (`product_sku`),
                          KEY pt_sinch_product_id (`sinch_product_id`),
@@ -1936,7 +1963,7 @@ class Sinch {
             );
             $this->print("--Parse Products 2");
 
-            //Products CSV is ID|Sku|Name|BrandID|MainImageURL|ThumbImageURL|Specifications|Description|DescriptionType|MediumImageURL|Title|Weight|ShortDescription|UNSPSC|EANCode|FamilyID|SeriesID|Score|ReleaseDate|EndOfLifeDate|Searches|Feature1|Value1|Feature2|Value2|Feature3|Value3|Feature4|Value4|LastYearSales|LastMonthSales
+            //Products CSV is ID|Sku|Name|BrandID|MainImageURL|ThumbImageURL|Specifications|Description|DescriptionType|MediumImageURL|Title|Weight|ShortDescription|UNSPSC|EANCode|FamilyID|SeriesID|Score|ReleaseDate|EndOfLifeDate|Searches|Feature1|Value1|Feature2|Value2|Feature3|Value3|Feature4|Value4|LastYearSales|LastMonthSales|ProductType
             // UNSPSC needs specific handling as it's a numeric field where 0 isn't an acceptable default value
             $this->_doQuery(
                 "LOAD DATA LOCAL INFILE '{$productsCsv}'
@@ -1976,12 +2003,14 @@ class Sinch {
                             list_summary_title_4,
                             list_summary_value_4,
                             implied_sales_year,
-                            implied_sales_month
+                            implied_sales_month,
+                            @product_type
                           )
                           SET unspsc = IF(CHAR_LENGTH(TRIM(@unspsc)) = 0, NULL, @unspsc),
                           main_image_url = IF(CHAR_LENGTH(TRIM(@main_image_url)) = 0, NULL, @main_image_url),
                           thumb_image_url = IF(CHAR_LENGTH(TRIM(@thumb_image_url)) = 0, NULL, @thumb_image_url),
-                          medium_image_url = IF(CHAR_LENGTH(TRIM(@medium_image_url)) = 0, NULL, @medium_image_url)"
+                          medium_image_url = IF(CHAR_LENGTH(TRIM(@medium_image_url)) = 0, NULL, @medium_image_url),
+                          product_type = IF(CHAR_LENGTH(TRIM(@product_type)) = 0, 1, @product_type)"
             );
 
 
@@ -3166,28 +3195,36 @@ class Sinch {
 
     public function runStockPriceImport(): void
     {
-        $this->initImportStatuses('PRICE STOCK');
-
-        $file_privileg = $this->checkDbPrivileges();
-        if (!$file_privileg) {
-            $this->_setErrorMessage("LOAD DATA option not set");
-            throw new LocalizedException(__("LOAD DATA option not set in the database"));
-        }
-
-        $local_infile = $this->checkLocalInFile();
-        if (!$local_infile) {
-            $this->_setErrorMessage("LOCAL INFILE is not enabled");
-            throw new LocalizedException(__("LOCAL INFILE not enabled in the database"));
-        }
-
         if ($this->canImport() && $this->isFullImportHaveBeenRun()) {
             try {
                 $current_vhost = $this->scopeConfig->getValue(
                     'web/unsecure/base_url',
                     ScopeInterface::SCOPE_STORE
                 );
-                $this->_doQuery("SELECT GET_LOCK('sinchimport_{$current_vhost}', 30)");
+                // See runSinchImport(): only proceed (and only record the run) once the lock is truly held
+                $lockAcquired = (int)$this->_doQuery("SELECT GET_LOCK('sinchimport_{$current_vhost}', 30)")->fetchColumn();
+                if ($lockAcquired !== 1) {
+                    $this->print("--------ANOTHER IMPORT IS HOLDING THE LOCK, ABANDONING THIS ATTEMPT--------");
+                    return;
+                }
+                $this->print("Import lock acquired");
+                $this->initImportStatuses('PRICE STOCK');
 
+                // See runSinchImport(): preconditions are checked once the run record exists so the
+                // recorded error is visible to an admin
+                $file_privileg = $this->checkDbPrivileges();
+                if (!$file_privileg) {
+                    $this->_setErrorMessage("LOAD DATA option not set");
+                    throw new LocalizedException(__("LOAD DATA option not set in the database"));
+                }
+
+                $local_infile = $this->checkLocalInFile();
+                if (!$local_infile) {
+                    $this->_setErrorMessage("LOCAL INFILE is not enabled");
+                    throw new LocalizedException(__("LOCAL INFILE not enabled in the database"));
+                }
+                // We need to empty sinch_import_status only when the lock is acquired otherwise we inadvertently erase status info on the running import if a second attempts to start
+                $this->prepareImportStatusTable();
                 $this->addImportStatus('Stock Price Start Import');
                 //Once we hold the import lock, check/await indexer completion
                 $this->print("Making sure no indexers are currently running");

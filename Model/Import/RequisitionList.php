@@ -61,7 +61,8 @@ class RequisitionList extends AbstractImportSection
 
         $this->startTimingStep('Load Data');
         // Requisition lists themselves
-        // ID|Name|Description|AccountGroupID
+        // ID|Name|Description|AccountGroupID|IsActive
+        // AccountGroupID can be empty, in which case the list isn't assigned to any account (and so is never created)
         $this->getConnection()->query(
             "LOAD DATA LOCAL INFILE '{$requisitionFile}'
                 INTO TABLE {$this->requisitionListTable}
@@ -69,11 +70,14 @@ class RequisitionList extends AbstractImportSection
                 OPTIONALLY ENCLOSED BY '\"'
                 LINES TERMINATED BY \"\r\n\"
                 IGNORE 1 LINES
-                (sinch_requisition_id, name, description, sinch_account_group)"
+                (sinch_requisition_id, name, description, @accountGroup, @isActive)
+                SET sinch_account_group = NULLIF(TRIM(@accountGroup), ''),
+                    is_active = IF(UPPER(TRIM(@isActive)) = 'FALSE', 0, 1)"
         );
 
         // Requisition Products
-        // ID|CoreListID|ProductID|Quantity|DaysInRequisition
+        // ID|CoreListID|ProductID|ServiceID|Quantity|Order|DaysInRequisition
+        // Rows carry either a ProductID or a ServiceID; services aren't processed yet and are dropped after loading
         $this->getConnection()->query(
             "LOAD DATA LOCAL INFILE '{$requisitionProdsFile}'
                 INTO TABLE {$this->requisitionProductTable}
@@ -81,11 +85,12 @@ class RequisitionList extends AbstractImportSection
                 OPTIONALLY ENCLOSED BY '\"'
                 LINES TERMINATED BY \"\r\n\"
                 IGNORE 1 LINES
-                (sinch_rq_product_id, sinch_requisition_id, sinch_product_id, quantity, days_in_requisition)"
+                (sinch_rq_product_id, sinch_requisition_id, sinch_product_id, @serviceId, quantity, position, days_in_requisition)
+                SET sinch_service_id = NULLIF(TRIM(@serviceId), '')"
         );
 
         // Requisition Bundles
-        // ID|CoreListID|BundleID|Quantity|DaysInRequisition
+        // ID|CoreListID|BundleID|Quantity|Order|DaysInRequisition
         $this->getConnection()->query(
             "LOAD DATA LOCAL INFILE '{$requisitionBundleFile}'
                 INTO TABLE {$this->requisitionBundleTable}
@@ -93,20 +98,41 @@ class RequisitionList extends AbstractImportSection
                 OPTIONALLY ENCLOSED BY '\"'
                 LINES TERMINATED BY \"\r\n\"
                 IGNORE 1 LINES
-                (sinch_rq_bundle_id, sinch_requisition_id, sinch_bundle_id, quantity, days_in_requisition)"
+                (sinch_rq_bundle_id, sinch_requisition_id, sinch_bundle_id, quantity, position, days_in_requisition)"
         );
 
         // Requisition Bundle Options
-        // CoreListBundleID|BundleItemID|ProductID
+        // CoreListBundleID|BundleItemID|ProductID|ServiceID
+        // As with the bundle selections file, service rows are dropped after loading; REPLACE prevents
+        // multiple service rows on the same option colliding on the primary key and aborting the load
         $this->getConnection()->query(
             "LOAD DATA LOCAL INFILE '{$requisitionBundleOptionsFile}'
-                INTO TABLE {$this->requisitionBundleItemsTable}
+                REPLACE INTO TABLE {$this->requisitionBundleItemsTable}
                 FIELDS TERMINATED BY '|'
                 OPTIONALLY ENCLOSED BY '\"'
                 LINES TERMINATED BY \"\r\n\"
                 IGNORE 1 LINES
-                (sinch_rq_bundle_id, sinch_bundle_item_id, sinch_product_id)"
+                (sinch_rq_bundle_id, sinch_bundle_item_id, sinch_product_id, @serviceId)
+                SET sinch_service_id = NULLIF(TRIM(@serviceId), '')"
         );
+
+        // Drop the service rows from both item tables now that the files are loaded (services aren't handled yet)
+        foreach ([
+            $this->requisitionProductTable => 'requisition product',
+            $this->requisitionBundleItemsTable => 'requisition bundle item',
+        ] as $table => $label) {
+            $skippedServiceRows = (int)$this->getConnection()->fetchOne(
+                "SELECT COUNT(*) FROM {$table} WHERE sinch_service_id IS NOT NULL"
+            );
+            if ($skippedServiceRows > 0) {
+                $this->getConnection()->query(
+                    "DELETE FROM {$table} WHERE sinch_service_id IS NOT NULL"
+                );
+                $this->logger->info(
+                    "Ignoring {$skippedServiceRows} {$label} row(s) which reference a service, as services are not currently processed"
+                );
+            }
+        }
         $this->endTimingStep();
 
         // Resolve the EAV attribute id for the customer 'account_id' attribute (Tigren_CompanyAccount)
@@ -127,6 +153,14 @@ class RequisitionList extends AbstractImportSection
 
         try {
             $connection->beginTransaction();
+
+            // Adopt the copies restored by the requisitionlist module's PostImport observer (which
+            // re-inserts all items by SKU just before this section runs) instead of creating duplicates.
+            // This runs before the deletions below so they always operate against a mapping table that
+            // reflects every item this feed currently wants.
+            $this->startTimingStep('Adopt restored requisition items');
+            $this->adoptRestoredItems($desiredLists);
+            $this->endTimingStep();
 
             // Delete per-account item copies that are no longer part of a desired (list, account).
             //  Items removed from a list are dropped here; empty lists are handled by the requisition deletion below.
@@ -150,6 +184,11 @@ class RequisitionList extends AbstractImportSection
             $this->reassignOwners($desiredLists);
             $this->endTimingStep();
 
+            // Re-apply list name/description from the feed onto existing lists (the feed owns these fields)
+            $this->startTimingStep('Update requisition list details');
+            $this->updateExistingLists();
+            $this->endTimingStep();
+
             // Create missing per-account product items
             $this->startTimingStep('Create missing requisition products');
             $this->createMissingProductItems($desiredLists);
@@ -162,6 +201,11 @@ class RequisitionList extends AbstractImportSection
             $this->createMissingBundleItems($desiredLists);
             $this->endTimingStep();
 
+            // Re-apply quantities from the feed onto existing items (the feed owns these too)
+            $this->startTimingStep('Update requisition item quantities');
+            $this->updateItemQuantities();
+            $this->endTimingStep();
+
             // G) Bundle selections/options/buyRequest - content is per bundle, duplicated across per-account item copies
             $this->startTimingStep('Create/update requisition bundle selections');
             $this->populateBundleSelections(
@@ -171,6 +215,11 @@ class RequisitionList extends AbstractImportSection
                 $this->getTableName('sinch_bundle_items_mapping'),
                 $this->getTableName('sinch_bundle_items_product_mapping')
             );
+            $this->endTimingStep();
+
+            // Managed lists are fully feed-owned: drop anything left that the export doesn't declare
+            $this->startTimingStep('Purge items not in the feed');
+            $this->purgeUnlistedItems();
             $this->endTimingStep();
 
             $connection->commit();
@@ -229,6 +278,7 @@ class RequisitionList extends AbstractImportSection
                     AND cei.value > 0
                 INNER JOIN {$customerEntityTable} ce
                     ON ce.entity_id = cei.entity_id
+                WHERE rl.is_active = 1
                 GROUP BY rl.sinch_requisition_id, acc.account_id",
             [":attrId" => $accountAttrId]
         );
@@ -255,6 +305,7 @@ class RequisitionList extends AbstractImportSection
                 FROM {$itemTable}
                 INNER JOIN {$this->requisitionListTable} rl
                     ON {$itemTable}.sinch_requisition_id = rl.sinch_requisition_id
+                    AND rl.is_active = 1
                 INNER JOIN {$accountTable} acc
                     ON acc.account_group_id = rl.sinch_account_group
                 INNER JOIN {$customerEntityIntTable} cei
@@ -456,6 +507,255 @@ class RequisitionList extends AbstractImportSection
     }
 
     /**
+     * Re-apply the name and description from the feed onto already created requisition lists.
+     * Like the Bundles section treats product name/description, the feed owns these fields,
+     * so any changes upstream (or manual edits) are overwritten on every import.
+     *
+     * @return void
+     */
+    private function updateExistingLists(): void
+    {
+        $requisitionTable = $this->getTableName('requisition');
+
+        $this->getConnection()->query(
+            "UPDATE {$requisitionTable} r
+            INNER JOIN {$this->requisitionListMappingTable} rlm
+                ON r.requisition_id = rlm.magento_requisition_id
+            INNER JOIN {$this->requisitionListTable} rl
+                ON rlm.sinch_requisition_id = rl.sinch_requisition_id
+            SET r.title = rl.name,
+                r.description = rl.description
+            WHERE r.title != rl.name
+            OR NOT (r.description <=> rl.description)"
+        );
+    }
+
+    /**
+     * Re-apply the quantity from the feed onto already created requisition items, for both
+     * simple product and bundle items (again, the feed owns these values)
+     *
+     * @return void
+     */
+    private function updateItemQuantities(): void
+    {
+        $requisitionItemTable = $this->getTableName('requisition_item');
+
+        $this->getConnection()->query(
+            "UPDATE {$requisitionItemTable} ri
+            INNER JOIN {$this->requisitionProductMappingTable} rpm
+                ON ri.requisition_item_id = rpm.magento_item_id
+            INNER JOIN {$this->requisitionProductTable} rp
+                ON rpm.sinch_rq_product_id = rp.sinch_rq_product_id
+            SET ri.qty = rp.quantity
+            WHERE ri.qty != rp.quantity"
+        );
+
+        $this->getConnection()->query(
+            "UPDATE {$requisitionItemTable} ri
+            INNER JOIN {$this->requisitionBundleMappingTable} rbm
+                ON ri.requisition_item_id = rbm.magento_item_id
+            INNER JOIN {$this->requisitionBundleTable} rb
+                ON rbm.sinch_rq_bundle_id = rb.sinch_rq_bundle_id
+            SET ri.qty = rb.quantity
+            WHERE ri.qty != rb.quantity"
+        );
+    }
+
+    /**
+     * Remove items from import-managed lists that the feed does not declare for that list.
+     * Managed lists are fully feed-owned, so anything else in one is stale and dropped: the
+     * restored copy of an item removed from the Sinch list (whose mapping row died with the
+     * nightly product rewrite and so is invisible to deleteRemovedItems under REWRITE mode),
+     * or an item added to the list from the storefront.
+     *
+     * Runs last in the transaction, once every feed item exists and is mapped. Feed rows are
+     * identified by current product/bundle entity id via this run's mapping tables; a feed row
+     * whose product is absent from the product feed can't be resolved and so its item is purged,
+     * which is intended (the product is no longer supplied).
+     *
+     * @return void
+     */
+    private function purgeUnlistedItems(): void
+    {
+        // Feed product/bundle entity ids per sinch requisition list for this run
+        $feedRows = $this->getConnection()->fetchAll(
+            "SELECT rp.sinch_requisition_id, spm.entity_id
+                FROM {$this->requisitionProductTable} rp
+                INNER JOIN {$this->getTableName('sinch_products_mapping')} spm
+                    ON spm.sinch_product_id = rp.sinch_product_id
+            UNION
+            SELECT rb.sinch_requisition_id, sbm.magento_id
+                FROM {$this->requisitionBundleTable} rb
+                INNER JOIN {$this->getTableName('sinch_bundle_mapping')} sbm
+                    ON sbm.sinch_id = rb.sinch_bundle_id"
+        );
+        $feedEntityIds = [];
+        foreach ($feedRows as $row) {
+            $feedEntityIds[$row['sinch_requisition_id']][] = (int)$row['entity_id'];
+        }
+
+        $listMappings = $this->getConnection()->fetchAll(
+            "SELECT sinch_requisition_id, magento_requisition_id FROM {$this->requisitionListMappingTable}"
+        );
+
+        foreach ($listMappings as $listMapping) {
+            $where = 'requisition_id = ' . (int)$listMapping['magento_requisition_id'];
+            $entityIds = $feedEntityIds[$listMapping['sinch_requisition_id']] ?? [];
+            if (!empty($entityIds)) {
+                $where .= ' AND product_id NOT IN (' . implode(',', $entityIds) . ')';
+            }
+
+            $purged = (int)$this->getConnection()->exec(
+                "DELETE FROM {$this->getTableName('requisition_item')} WHERE {$where}"
+            );
+            if ($purged > 0) {
+                $this->logger->info(
+                    "Purged {$purged} item(s) from managed requisition {$listMapping['magento_requisition_id']} "
+                    . "(feed list {$listMapping['sinch_requisition_id']}) as they are not part of the feed"
+                );
+            }
+        }
+    }
+
+    /**
+     * Adopt the copies of feed items restored by the SITC\Requisition module's backup/restore
+     * observers, by inserting rows for them into the item mapping tables.
+     *
+     * In REWRITE mode the product import's cascade wipes requisition items along with our mapping
+     * rows; the requisitionlist module then restores every item by SKU (with remapped product ids)
+     * just before this section runs. Those restored items are the same ones the feed wants, so we
+     * claim them here rather than letting createMissingProductItems/createMissingBundleItems insert
+     * duplicates. Once mapped, the buyRequest and bundle selection steps below rewrite their option
+     * data against this import's option/selection ids, and the quantity updates fix up their qty.
+     * Restored copies are matched by product identity through the sinch mapping tables, so sinch
+     * product ids and sinch bundle ids (separate number spaces) can't claim each other's items.
+     *
+     * @param array $desiredLists "list:account" => first_customer_id
+     * @return void
+     */
+    private function adoptRestoredItems(array $desiredLists): void
+    {
+        $requisitionItemTable = $this->getTableName('requisition_item');
+        $productMappingTable = $this->getTableName('sinch_products_mapping');
+        $bundleMappingTable = $this->getTableName('sinch_bundle_mapping');
+
+        foreach ($desiredLists as $key => $firstCustomerId) {
+            [$reqId, $accountId] = explode(':', $key);
+
+            $magentoReqId = $this->getConnection()->fetchOne(
+                "SELECT magento_requisition_id FROM {$this->requisitionListMappingTable}
+                    WHERE sinch_requisition_id = :reqId AND account_id = :accountId",
+                [":reqId" => $reqId, ":accountId" => $accountId]
+            );
+            if (!$magentoReqId) {
+                continue; // list not created (e.g. missing data); nothing to adopt into
+            }
+
+            // Item ids covered by either mapping table, including ones adopted earlier in this loop
+            $claimedSql = "SELECT magento_item_id FROM {$this->requisitionProductMappingTable}
+                           UNION SELECT magento_item_id FROM {$this->requisitionBundleMappingTable}";
+
+            // Simple product items, in feed order so earlier positions claim first
+            $products = $this->getConnection()->fetchAll(
+                "SELECT sinch_rq_product_id, sinch_product_id FROM {$this->requisitionProductTable}
+                    WHERE sinch_requisition_id = :reqId
+                    ORDER BY position, sinch_rq_product_id",
+                [":reqId" => $reqId]
+            );
+            foreach ($products as $product) {
+                $alreadyMapped = $this->getConnection()->fetchOne(
+                    "SELECT 1 FROM {$this->requisitionProductMappingTable}
+                        WHERE sinch_rq_product_id = :prodId AND account_id = :accountId",
+                    [":prodId" => $product['sinch_rq_product_id'], ":accountId" => $accountId]
+                );
+                if ($alreadyMapped) {
+                    continue;
+                }
+
+                $itemId = $this->getConnection()->fetchOne(
+                    "SELECT ri.requisition_item_id
+                        FROM {$requisitionItemTable} ri
+                        INNER JOIN {$productMappingTable} spm
+                            ON spm.entity_id = ri.product_id
+                            AND spm.sinch_product_id = :sinchProductId
+                        WHERE ri.requisition_id = :magentoReqId
+                        AND ri.requisition_item_id NOT IN ({$claimedSql})
+                        ORDER BY ri.requisition_item_id ASC
+                        LIMIT 1",
+                    [
+                        ":sinchProductId" => $product['sinch_product_id'],
+                        ":magentoReqId" => (int)$magentoReqId,
+                    ]
+                );
+                if (!$itemId) {
+                    continue; // no unrestored copy (first run, or the product wasn't on the list before)
+                }
+
+                $this->getConnection()->insert(
+                    $this->requisitionProductMappingTable,
+                    [
+                        'sinch_rq_product_id' => $product['sinch_rq_product_id'],
+                        'account_id' => $accountId,
+                        'magento_item_id' => (int)$itemId,
+                    ]
+                );
+                $this->log(
+                    "Adopted restored requisition item {$itemId} for requisition product {$product['sinch_rq_product_id']} on account {$accountId}"
+                );
+            }
+
+            // Bundle items, same approach via the bundle mapping table
+            $bundles = $this->getConnection()->fetchAll(
+                "SELECT sinch_rq_bundle_id, sinch_bundle_id FROM {$this->requisitionBundleTable}
+                    WHERE sinch_requisition_id = :reqId
+                    ORDER BY position, sinch_rq_bundle_id",
+                [":reqId" => $reqId]
+            );
+            foreach ($bundles as $bundle) {
+                $alreadyMapped = $this->getConnection()->fetchOne(
+                    "SELECT 1 FROM {$this->requisitionBundleMappingTable}
+                        WHERE sinch_rq_bundle_id = :bundleId AND account_id = :accountId",
+                    [":bundleId" => $bundle['sinch_rq_bundle_id'], ":accountId" => $accountId]
+                );
+                if ($alreadyMapped) {
+                    continue;
+                }
+
+                $itemId = $this->getConnection()->fetchOne(
+                    "SELECT ri.requisition_item_id
+                        FROM {$requisitionItemTable} ri
+                        INNER JOIN {$bundleMappingTable} bm
+                            ON bm.magento_id = ri.product_id
+                            AND bm.sinch_id = :sinchBundleId
+                        WHERE ri.requisition_id = :magentoReqId
+                        AND ri.requisition_item_id NOT IN ({$claimedSql})
+                        ORDER BY ri.requisition_item_id ASC
+                        LIMIT 1",
+                    [
+                        ":sinchBundleId" => $bundle['sinch_bundle_id'],
+                        ":magentoReqId" => (int)$magentoReqId,
+                    ]
+                );
+                if (!$itemId) {
+                    continue;
+                }
+
+                $this->getConnection()->insert(
+                    $this->requisitionBundleMappingTable,
+                    [
+                        'sinch_rq_bundle_id' => $bundle['sinch_rq_bundle_id'],
+                        'account_id' => $accountId,
+                        'magento_item_id' => (int)$itemId,
+                    ]
+                );
+                $this->log(
+                    "Adopted restored requisition item {$itemId} for requisition bundle {$bundle['sinch_rq_bundle_id']} on account {$accountId}"
+                );
+            }
+        }
+    }
+
+    /**
      * Create missing per-account product items for every desired (list, account), attached to the
      * mapped (account-specific) requisition row
      *
@@ -487,9 +787,11 @@ class RequisitionList extends AbstractImportSection
                 continue; // list not created (e.g. missing data); nothing to attach
             }
 
+            // Insert in feed Order, so item ids ascend with the intended display position
             $products = $this->getConnection()->fetchAll(
                 "SELECT sinch_rq_product_id, quantity FROM {$this->requisitionProductTable}
-                    WHERE sinch_requisition_id = :reqId",
+                    WHERE sinch_requisition_id = :reqId
+                    ORDER BY position, sinch_rq_product_id",
                 [":reqId" => $reqId]
             );
 
@@ -611,9 +913,11 @@ class RequisitionList extends AbstractImportSection
                 continue;
             }
 
+            // Insert in feed Order, so item ids ascend with the intended display position
             $bundles = $this->getConnection()->fetchAll(
                 "SELECT sinch_rq_bundle_id, quantity FROM {$this->requisitionBundleTable}
-                    WHERE sinch_requisition_id = :reqId",
+                    WHERE sinch_requisition_id = :reqId
+                    ORDER BY position, sinch_rq_bundle_id",
                 [":reqId" => $reqId]
             );
 
@@ -843,53 +1147,71 @@ class RequisitionList extends AbstractImportSection
         $bundleItemsTable = $this->getTableName('sinch_bundle_items');
         $bundleItemsProductTable = $this->getTableName('sinch_bundle_items_products');
 
-        // ID|Name|Description
+        // ID|Name|Description|AccountGroupID|IsActive
         $this->getConnection()->query(
             "CREATE TABLE IF NOT EXISTS {$this->requisitionListTable} (
                 sinch_requisition_id int(11) UNSIGNED NOT NULL PRIMARY KEY,
                 name varchar(255) NOT NULL,
                 description mediumtext,
-                sinch_account_group int(11) UNSIGNED NOT NULL
+                sinch_account_group int(11) UNSIGNED NULL,
+                is_active int(1) NOT NULL DEFAULT 1
             )"
         );
 
-        // ID|CoreListID|ProductID|Quantity|DaysInRequisition
+        // ID|CoreListID|ProductID|ServiceID|Quantity|Order|DaysInRequisition
         $this->getConnection()->query(
             "CREATE TABLE IF NOT EXISTS {$this->requisitionProductTable} (
                 sinch_rq_product_id int(11) UNSIGNED NOT NULL PRIMARY KEY,
                 sinch_requisition_id int(11) UNSIGNED NOT NULL,
                 sinch_product_id int(11) NOT NULL,
+                sinch_service_id int(11) NULL,
                 quantity decimal(12,4) NOT NULL,
+                position int(11) NOT NULL DEFAULT 0,
                 days_in_requisition int(11),
                 FOREIGN KEY (sinch_requisition_id) REFERENCES {$this->requisitionListTable} (sinch_requisition_id) ON UPDATE CASCADE ON DELETE CASCADE
             )"
         );
 
-        // ID|CoreListID|BundleID|Quantity|DaysInRequisition
+        // ID|CoreListID|BundleID|Quantity|Order|DaysInRequisition
         $this->getConnection()->query(
             "CREATE TABLE IF NOT EXISTS {$this->requisitionBundleTable} (
                 sinch_rq_bundle_id int(11) UNSIGNED NOT NULL PRIMARY KEY,
                 sinch_requisition_id int(11) UNSIGNED NOT NULL,
                 sinch_bundle_id int(11) UNSIGNED NOT NULL,
                 quantity decimal(12,4) NOT NULL,
+                position int(11) NOT NULL DEFAULT 0,
                 days_in_requisition int(11),
                 FOREIGN KEY (sinch_requisition_id) REFERENCES {$this->requisitionListTable} (sinch_requisition_id) ON UPDATE CASCADE ON DELETE CASCADE,
                 FOREIGN KEY (sinch_bundle_id) REFERENCES {$bundleTable} (sinch_id) ON UPDATE CASCADE ON DELETE CASCADE
             )"
         );
 
-        // CoreListBundleID|BundleItemID|ProductID
+        // CoreListBundleID|BundleItemID|ProductID|ServiceID
         $this->getConnection()->query(
             "CREATE TABLE IF NOT EXISTS {$this->requisitionBundleItemsTable} (
                 sinch_rq_bundle_id int(11) UNSIGNED NOT NULL,
                 sinch_bundle_item_id int(11) UNSIGNED NOT NULL,
                 sinch_product_id int(11) NOT NULL,
+                sinch_service_id int(11) NULL,
                 PRIMARY KEY (sinch_rq_bundle_id, sinch_bundle_item_id),
                 FOREIGN KEY (sinch_rq_bundle_id) REFERENCES {$this->requisitionBundleTable} (sinch_rq_bundle_id) ON UPDATE CASCADE ON DELETE CASCADE,
                 FOREIGN KEY (sinch_bundle_item_id) REFERENCES {$bundleItemsTable} (sinch_item_id) ON UPDATE CASCADE ON DELETE CASCADE,
                 FOREIGN KEY (sinch_bundle_item_id, sinch_product_id) REFERENCES {$bundleItemsProductTable} (sinch_item_id, sinch_product_id) ON UPDATE CASCADE ON DELETE CASCADE
             )"
         );
+
+        // Bring tables created by older versions of this code up to the current feed format
+        $this->addColumnIfMissing($this->requisitionListTable, 'is_active', 'int(1) NOT NULL DEFAULT 1');
+        if ($this->columnIsNotNull($this->requisitionListTable, 'sinch_account_group')) {
+            // The export now allows an empty AccountGroupID
+            $this->getConnection()->query(
+                "ALTER TABLE {$this->requisitionListTable} MODIFY sinch_account_group int(11) UNSIGNED NULL"
+            );
+        }
+        $this->addColumnIfMissing($this->requisitionProductTable, 'sinch_service_id', 'int(11) NULL AFTER sinch_product_id');
+        $this->addColumnIfMissing($this->requisitionProductTable, 'position', 'int(11) NOT NULL DEFAULT 0 AFTER quantity');
+        $this->addColumnIfMissing($this->requisitionBundleTable, 'position', 'int(11) NOT NULL DEFAULT 0 AFTER quantity');
+        $this->addColumnIfMissing($this->requisitionBundleItemsTable, 'sinch_service_id', 'int(11) NULL AFTER sinch_product_id');
 
         // Mapping tables
         $this->getConnection()->query(

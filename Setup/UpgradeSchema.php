@@ -242,6 +242,13 @@ class UpgradeSchema implements UpgradeSchemaInterface
             $this->upgradeForBundlesBackup($installer);
         }
 
+        // The bundles backup table's option_id FK was originally created without ON DELETE CASCADE,
+        // which aborts the import with error 1451 ("Cannot delete or update a parent row") whenever
+        // products removed from the feed include bundle products whose selections are backed up
+        if (version_compare($context->getVersion(), '2.5.8', '<')) {
+            $this->fixBundlesBackupOptionForeignKey($installer);
+        }
+
         $installer->endSetup();
     }
 
@@ -541,10 +548,49 @@ class UpgradeSchema implements UpgradeSchemaInterface
                 $installer->getFkName($tableName, 'option_id', $cpboTable, 'option_id'),
                 'option_id',
                 $cpboTable,
-                'option_id'
+                'option_id',
+                Table::ACTION_CASCADE
             )
             ->setComment('Sinchimport Bundle Product Options Backup Table');
         // Now actually create the table
         $installer->getConnection()->createTable($table);
+    }
+
+    /**
+     * Re-create the bundles backup table's option_id foreign key with ON DELETE CASCADE (if needed),
+     * so deleting a bundle product (e.g. one that dropped out of the feed) also drops its backup rows
+     * instead of being refused by the foreign key
+     * @throws Zend_Db_Exception
+     */
+    private function fixBundlesBackupOptionForeignKey(SchemaSetupInterface $installer): void
+    {
+        $connection = $installer->getConnection();
+        $cpboTable = $installer->getTable('catalog_product_bundle_option');
+        $tableName = $installer->getTable('sinchimport_bundle_product_backup');
+        if (!$connection->isTableExists($tableName)) {
+            return;
+        }
+        $fkName = $installer->getFkName($tableName, 'option_id', $cpboTable, 'option_id');
+        $deleteRule = $connection->fetchOne(
+            "SELECT DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS
+             WHERE CONSTRAINT_SCHEMA = DATABASE()
+                AND TABLE_NAME = :table_name
+                AND CONSTRAINT_NAME = :fk_name",
+            [':table_name' => $tableName, ':fk_name' => $fkName]
+        );
+        if (strcasecmp((string)$deleteRule, 'CASCADE') === 0) {
+            return; // FK already has the right delete rule
+        }
+        if ($deleteRule !== null) {
+            $connection->dropForeignKey($tableName, $fkName);
+        }
+        $connection->addForeignKey(
+            $fkName,
+            $tableName,
+            'option_id',
+            $cpboTable,
+            'option_id',
+            Table::ACTION_CASCADE
+        );
     }
 }

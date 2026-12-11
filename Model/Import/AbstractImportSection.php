@@ -66,6 +66,78 @@ abstract class AbstractImportSection {
         return $this->resourceConn->getTableName($table);
     }
 
+    /**
+     * Check whether a column exists on a table
+     * @param string $table Resolved table name
+     * @param string $column Column name
+     * @return bool
+     */
+    protected function columnExists(string $table, string $column): bool
+    {
+        return $this->getConnection()->tableColumnExists($table, $column);
+    }
+
+    /**
+     * Add a column to an import (staging) table if a previous version of the module created it without
+     * the column. Import tables are cleared and repopulated each run, so a plain ALTER is safe here and
+     * avoids needing a setup-upgrade on every environment running a new feed format
+     * @param string $table Resolved table name
+     * @param string $column Column name
+     * @param string $definition Column definition, e.g. "int(1) NOT NULL DEFAULT 1"
+     * @return void
+     */
+    protected function addColumnIfMissing(string $table, string $column, string $definition): void
+    {
+        if (!$this->columnExists($table, $column)) {
+            // We do the alter ourselves as addColumn notes that definition is expected to be an array to maintain cross-DB compatibility
+            $this->getConnection()->query("ALTER TABLE {$table} ADD COLUMN {$column} {$definition}");
+        }
+    }
+
+    /**
+     * Drop a column from an import (staging) table if a previous version of the module created it with
+     * the column, but the new feed format no longer provides the data
+     * @param string $table Resolved table name
+     * @param string $column Column name
+     * @return void
+     */
+    protected function dropColumnIfPresent(string $table, string $column): void
+    {
+        if ($this->columnExists($table, $column)) {
+            $this->getConnection()->dropColumn($table, $column);
+        }
+    }
+
+    /**
+     * Check whether a column is currently declared NOT NULL
+     * @param string $table Resolved table name
+     * @param string $column Column name
+     * @return bool
+     */
+    protected function columnIsNotNull(string $table, string $column): bool
+    {
+        $nullable = $this->getConnection()->fetchOne(
+            "SELECT IS_NULLABLE
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE()
+                AND TABLE_NAME = :table
+                AND COLUMN_NAME = :column",
+            [":table" => $table, ":column" => $column]
+        );
+        return $nullable === 'NO';
+    }
+
+    /**
+     * Drop an import (staging) table which the current feed format no longer produces data for.
+     * Only intended for tables no other table has foreign keys to
+     * @param string $table Unprefixed table name
+     * @return void
+     */
+    protected function dropTableIfPresent(string $table): void
+    {
+        $this->getConnection()->query("DROP TABLE IF EXISTS {$this->getTableName($table)}");
+    }
+
     protected function log($msg, $print = true): void
     {
         if($print){

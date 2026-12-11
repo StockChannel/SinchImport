@@ -34,7 +34,6 @@ class Download extends AbstractHelper
     public const FILE_REVIEWS = 'Reviews.csv';
     public const FILE_PRODUCT_DISTRIBUTOR = 'ProductDistributor.csv';
     public const FILE_BUNDLES = 'Bundles.csv';
-    public const FILE_BUNDLE_CATEGORIES = 'BundlesCategories.csv';
     public const FILE_BUNDLE_ITEMS = 'BundlesItems.csv';
     public const FILE_BUNDLE_ITEMS_PRODUCTS = 'BundlesItemsProducts.csv';
     public const FILE_BUNDLE_GROUPS = 'BundlesAccountGroups.csv';
@@ -59,22 +58,21 @@ class Download extends AbstractHelper
         self::FILE_PRODUCTS_GALLERY_PICTURES => 'ProductID|MainImageURL|ThumbImageURL',
         self::FILE_PRODUCT_CATEGORIES => 'ProductID|CategoryID',
         self::FILE_PRODUCT_FEATURES => 'ID|ProductID|RestrictedValueID',
-        self::FILE_PRODUCTS => 'ID|Sku|Name|BrandID|MainImageURL|ThumbImageURL|Specifications|Description|DescriptionType|MediumImageURL|Title|Weight|ShortDescription|UNSPSC|EANCode|FamilyID|SeriesID|Score|ReleaseDate|EndOfLifeDate|Searches|Feature1|Value1|Feature2|Value2|Feature3|Value3|Feature4|Value4|LastYearSales|LastMonthSales',
+        self::FILE_PRODUCTS => 'ID|Sku|Name|BrandID|MainImageURL|ThumbImageURL|Specifications|Description|DescriptionType|MediumImageURL|Title|Weight|ShortDescription|UNSPSC|EANCode|FamilyID|SeriesID|Score|ReleaseDate|EndOfLifeDate|Searches|Feature1|Value1|Feature2|Value2|Feature3|Value3|Feature4|Value4|LastYearSales|LastMonthSales|ProductType',
         self::FILE_REASONS_TO_BUY => 'ID|No|Value|Title|HighPic',
         self::FILE_RELATED_PRODUCTS => 'ProductID|RelatedProductID',
         self::FILE_RESTRICTED_VALUES => 'ID|CategoryFeatureID|Text|Order',
         self::FILE_STOCK_AND_PRICES => 'ProductID|Stock|Price|Cost',
         self::FILE_REVIEWS => 'ID|Score|Date|URL|Author|Comment|Good|Bad|BottomLine|Site|AwardImageURL|AwardImage80URL|AwardImage200URL',
         self::FILE_PRODUCT_DISTRIBUTOR => 'ProductID|DistributorID',
-        self::FILE_BUNDLES => 'ID|Name|Price|Sku|ImageURL|Visibility',
-        self::FILE_BUNDLE_CATEGORIES => 'BundleID|CategoryID',
-        self::FILE_BUNDLE_ITEMS => 'ID|BundleID|Title|InputType|Required',
-        self::FILE_BUNDLE_ITEMS_PRODUCTS => 'BundleItemID|ProductID|Quantity|Order|IsDefault',
+        self::FILE_BUNDLES => 'ID|Name|Description|Price|Sku|IsActive',
+        self::FILE_BUNDLE_ITEMS => 'ID|BundleID|Title|InputType|Required|Order',
+        self::FILE_BUNDLE_ITEMS_PRODUCTS => 'BundleItemID|ProductID|ServiceID|Quantity|Order|IsDefault|PriceOverride',
         self::FILE_BUNDLE_GROUPS => 'BundleID|AccountGroupID',
-        self::FILE_REQUISITION_LIST => 'ID|Name|Description|AccountGroupID',
-        self::FILE_REQUISITION_LIST_PRODUCTS => 'ID|CoreListID|ProductID|Quantity|DaysInRequisition',
-        self::FILE_REQUISITION_LIST_BUNDLES => 'ID|CoreListID|BundleID|Quantity|DaysInRequisition',
-        self::FILE_REQUISITION_LIST_BUNDLE_ITEMS_PRODUCTS => 'CoreListBundleID|BundleItemID|ProductID',
+        self::FILE_REQUISITION_LIST => 'ID|Name|Description|AccountGroupID|IsActive',
+        self::FILE_REQUISITION_LIST_PRODUCTS => 'ID|CoreListID|ProductID|ServiceID|Quantity|Order|DaysInRequisition',
+        self::FILE_REQUISITION_LIST_BUNDLES => 'ID|CoreListID|BundleID|Quantity|Order|DaysInRequisition',
+        self::FILE_REQUISITION_LIST_BUNDLE_ITEMS_PRODUCTS => 'CoreListBundleID|BundleItemID|ProductID|ServiceID',
     ];
 
     private ConsoleOutput $output;
@@ -183,6 +181,11 @@ class Download extends AbstractHelper
      */
     public function downloadFile(string $file): bool
     {
+        //Ensure any existing version of the file (or its gzipped version) is removed from the save
+        //directory before attempting the download. Otherwise a failure partway through (missing remote
+        //file, FTP failure, etc) could leave the previous import's file to be processed as if fresh
+        $this->removeSavedFile($file);
+
         if($this->ftpConn == null) {
             $this->print("You aren't connected to Sinch FTP");
             return false;
@@ -192,9 +195,6 @@ class Download extends AbstractHelper
         $fileGzipped = false;
 
         if ($this->enableLocalOverrides) {
-            @unlink($this->saveDir . $file);
-            @unlink($this->saveDir . $file . ".gz");
-
             if (is_file($this->localOverrideDir . $file . '.gz')) {
                 $this->print("Using local override of {$file}.gz");
                 // Exists and is gzipped
@@ -248,10 +248,6 @@ class Download extends AbstractHelper
         $filePath = $file . ($fileGzipped ? ".gz" : "");
         $expectedSize = \ftp_size($this->ftpConn, $filePath);
 
-        //Ensure the files are removed prior to fresh download
-        @unlink($this->saveDir . $file);
-        @unlink($this->saveDir . $file . ".gz");
-
         $this->print("Downloading $filePath (" . ($expectedSize != -1 ? "$expectedSize bytes" : "unknown size") . ")...", false);
         $state = @\ftp_nb_get(
             $this->ftpConn,
@@ -275,6 +271,8 @@ class Download extends AbstractHelper
             $this->print("Attempting fallback to wget for download of " . $filePath);
             if (!$this->wget($filePath)) {
                 $this->print('Failed to download ' . $filePath . " from FTP server");
+                //Clear any partial download so it can't be mistaken for a complete file later
+                $this->removeSavedFile($file);
                 return false;
             }
         } else {
@@ -304,6 +302,17 @@ class Download extends AbstractHelper
             @ftp_close($this->ftpConn);
             $this->ftpConn = null;
         }
+    }
+
+    /**
+     * Remove any existing version of the given file (plain or gzipped) from the save directory
+     * @param string $file
+     * @return void
+     */
+    private function removeSavedFile(string $file): void
+    {
+        @unlink($this->saveDir . $file);
+        @unlink($this->saveDir . $file . ".gz");
     }
 
     /**
